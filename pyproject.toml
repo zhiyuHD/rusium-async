@@ -3,7 +3,7 @@ requires = ["maturin>=1.0"]
 build-backend = "maturin"
 
 [project]
-name = "rusium"
+name = "rusium-async"
 requires-python = ">=3.10"
 version = "0.1.0"
 description = "High-performance Python async runtime engine written in Rust"
