@@ -1,0 +1,15 @@
+[build-system]
+requires = ["maturin>=1.0"]
+build-backend = "maturin"
+
+[project]
+name = "rusium"
+requires-python = ">=3.10"
+version = "0.1.0"
+description = "High-performance Python async runtime engine written in Rust"
+
+[dependency-groups]
+dev = ["maturin>=1.0"]
+
+[tool.maturin]
+module-name = "rusium._rusium"

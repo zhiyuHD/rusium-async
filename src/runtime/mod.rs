@@ -1,0 +1,44 @@
+pub mod timer;
+pub mod waker;
+pub mod task;
+pub mod loop_;
+
+use std::cell::RefCell;
+use std::sync::Arc;
+use std::task::Waker;
+
+use loop_::SharedCore;
+use crate::task::scheduler::TaskScheduler;
+
+pub(crate) struct RuntimeContext {
+    pub shared: Arc<SharedCore>,
+    pub pool: Arc<TaskScheduler>,
+    pub current_waker: Option<Waker>,
+}
+
+thread_local! {
+    pub(crate) static RUNTIME: RefCell<Option<RuntimeContext>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn with_runtime<F, R>(f: F) -> R
+where
+    F: FnOnce(&mut RuntimeContext) -> R,
+{
+    RUNTIME.with(|rt| {
+        let mut guard = rt.borrow_mut();
+        let ctx = guard.as_mut().expect("rusium runtime not initialized. Call rusium.run() first");
+        f(ctx)
+    })
+}
+
+pub(crate) fn set_runtime(ctx: RuntimeContext) {
+    RUNTIME.with(|rt| {
+        *rt.borrow_mut() = Some(ctx);
+    });
+}
+
+pub(crate) fn clear_runtime() {
+    RUNTIME.with(|rt| {
+        *rt.borrow_mut() = None;
+    });
+}
