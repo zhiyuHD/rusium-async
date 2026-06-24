@@ -2,6 +2,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
+use std::task::Waker;
 use std::thread;
 
 use pyo3::exceptions::{PyConnectionError, PyOSError, PyStopIteration};
@@ -37,39 +38,56 @@ fn spawn_io_thread(
     read_tx: Sender<Vec<u8>>,
     write_rx: Receiver<Vec<u8>>,
     shutdown_rx: Receiver<()>,
+    read_waker: Arc<Mutex<Option<Waker>>>,
 ) {
+    let mut reader = stream.try_clone().expect("try_clone failed");
+    let reader_rx = shutdown_rx; // moved into reader thread
+
+    // Reader thread: blocking read → immediate data delivery
     thread::spawn(move || {
-        stream.set_nonblocking(false).ok();
-        let mut stream = stream;
+        reader.set_read_timeout(Some(std::time::Duration::from_millis(1))).ok();
+        let mut buf = vec![0u8; 65536];
         loop {
-            if shutdown_rx.try_recv().is_ok() { break; }
-            if let Ok(data) = write_rx.try_recv() {
-                let _ = stream.write_all(&data);
+            match reader_rx.try_recv() {
+                Ok(()) | Err(mpsc::TryRecvError::Disconnected) => break,
+                _ => {}
             }
-            let mut buf = vec![0u8; 4096];
-            match stream.read(&mut buf) {
+            match reader.read(&mut buf) {
                 Ok(0) => break,
-                Ok(n) => { buf.truncate(n); let _ = read_tx.send(buf); }
+                Ok(n) => {
+                    buf.truncate(n);
+                    let _ = read_tx.send(std::mem::take(&mut buf));
+                    // Wake the task waiting on this stream
+                    if let Some(w) = read_waker.lock().unwrap().take() {
+                        w.wake();
+                    }
+                    buf = vec![0u8; 65536];
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut || e.kind() == std::io::ErrorKind::WouldBlock => continue,
                 Err(_) => break,
             }
+        }
+    });
+
+    // Writer thread: blocking recv → efficient write
+    thread::spawn(move || {
+        let mut stream = stream;
+        while let Ok(data) = write_rx.recv() {
+            if stream.write_all(&data).is_err() { break; }
         }
     });
 }
 
 // ---------------------------------------------------------------------------
-// ReadAwaitable / ReadIter
+// ReadAwaitable / ReadIter — with internal buffer for partial reads
 // ---------------------------------------------------------------------------
 
 #[pyclass]
 struct ReadAwaitable {
     rx: SharedRx<Vec<u8>>,
+    buf: Arc<Mutex<Vec<u8>>>,
     size: usize,
-}
-
-impl ReadAwaitable {
-    fn from_parts(rx: SharedRx<Vec<u8>>, size: usize) -> Self {
-        Self { rx, size }
-    }
+    read_waker: Arc<Mutex<Option<Waker>>>,
 }
 
 #[pymethods]
@@ -77,8 +95,10 @@ impl ReadAwaitable {
     fn __await__(slf: PyRef<'_, Self>) -> PyResult<Py<ReadIter>> {
         Py::new(slf.py(), ReadIter {
             rx: slf.rx.clone(),
+            buf: Arc::clone(&slf.buf),
             size: slf.size,
             done: false,
+            read_waker: Arc::clone(&slf.read_waker),
         })
     }
 }
@@ -86,8 +106,10 @@ impl ReadAwaitable {
 #[pyclass]
 struct ReadIter {
     rx: SharedRx<Vec<u8>>,
+    buf: Arc<Mutex<Vec<u8>>>,
     size: usize,
     done: bool,
+    read_waker: Arc<Mutex<Option<Waker>>>,
 }
 
 impl ReadIter {
@@ -95,30 +117,51 @@ impl ReadIter {
         if self.done {
             return Err(PyStopIteration::new_err(()));
         }
-        match self.rx.try_recv() {
-            Ok(data) => {
+        // 1. Drain buffer first (from a previous partial read)
+        {
+            let mut buf = self.buf.lock().unwrap();
+            if !buf.is_empty() {
+                let (chunk, remaining) = if buf.len() <= self.size {
+                    (buf.clone(), Vec::new())
+                } else {
+                    (buf[..self.size].to_vec(), buf[self.size..].to_vec())
+                };
+                *buf = remaining;
                 self.done = true;
-                let len = data.len().min(self.size);
-                Err(PyStopIteration::new_err(data[..len].to_vec()))
+                return Err(PyStopIteration::new_err(chunk));
             }
-            Err(mpsc::TryRecvError::Empty) => {
-                runtime::with_runtime(|rt| {
-                    if let Some(waker) = rt.current_waker.take() {
-                        let deadline = std::time::Instant::now()
-                            + std::time::Duration::from_millis(5);
-                        rt.shared.data.lock().unwrap().timers.add(deadline, waker);
-                        let val: u64 = 1;
-                        unsafe {
-                            libc::write(rt.shared.wake_fd, &val as *const u64 as *const libc::c_void, 8);
-                        }
+        }
+
+        // 2. Try receiving from the IO thread
+        loop {
+            match self.rx.try_recv() {
+                Ok(data) => {
+                    if data.len() <= self.size {
+                        self.done = true;
+                        return Err(PyStopIteration::new_err(data));
                     }
-                    rt.current_waker = None;
-                });
-                Ok(None)
-            }
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.done = true;
-                Err(PyStopIteration::new_err(Vec::<u8>::new()))
+                    // Partial read — stash the rest in the buffer
+                    let chunk = data[..self.size].to_vec();
+                    *self.buf.lock().unwrap() = data[self.size..].to_vec();
+                    self.done = true;
+                    return Err(PyStopIteration::new_err(chunk));
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    runtime::with_runtime(|rt| {
+                        if let Some(waker) = rt.current_waker.take() {
+                            *self.read_waker.lock().unwrap() = Some(waker.clone());
+                            let deadline = std::time::Instant::now()
+                                + std::time::Duration::from_millis(1);
+                            rt.shared.data.lock().unwrap().timers.add(deadline, waker);
+                        }
+                        rt.current_waker = None;
+                    });
+                    return Ok(Some(Vec::new()));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.done = true;
+                    return Err(PyStopIteration::new_err(Vec::<u8>::new()));
+                }
             }
         }
     }
@@ -202,14 +245,21 @@ impl WriteIter {
 pub struct PyTcpStream {
     addr: String,
     rx: SharedRx<Vec<u8>>,
+    buf: Arc<Mutex<Vec<u8>>>,
     tx: Arc<Mutex<Sender<Vec<u8>>>>,
     shutdown: Arc<Mutex<Sender<()>>>,
+    read_waker: Arc<Mutex<Option<Waker>>>,
 }
 
 #[pymethods]
 impl PyTcpStream {
     fn read(&self, size: usize) -> ReadAwaitable {
-        ReadAwaitable::from_parts(self.rx.clone(), size)
+        ReadAwaitable {
+            rx: self.rx.clone(),
+            buf: Arc::clone(&self.buf),
+            size,
+            read_waker: Arc::clone(&self.read_waker),
+        }
     }
 
     fn write(&self, data: Vec<u8>) -> WriteAwaitable {
@@ -307,13 +357,18 @@ pub fn open_connection(_py: Python<'_>, host: String, port: u16) -> PyResult<PyT
     let stream = TcpStream::connect(addr)
         .map_err(|e| PyConnectionError::new_err(format!("{e}")))?;
 
-    spawn_io_thread(stream, read_tx, write_rx, shutdown_rx);
+    let read_waker: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
+    let buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+
+    spawn_io_thread(stream, read_tx, write_rx, shutdown_rx, Arc::clone(&read_waker));
 
     Ok(PyTcpStream {
         addr: addr_str,
         rx: SharedRx::new(read_rx),
+        buf,
         tx: Arc::new(Mutex::new(write_tx)),
         shutdown: Arc::new(Mutex::new(shutdown_tx)),
+        read_waker,
     })
 }
 

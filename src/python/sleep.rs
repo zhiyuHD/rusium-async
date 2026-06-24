@@ -40,17 +40,24 @@ impl SleepIter {
         }
         let now = Instant::now();
         if now >= self.deadline {
+            eprintln!("[rusium] sleep: deadline reached, completing");
             self.done = true;
             return Err(PyStopIteration::new_err(()));
         }
 
+        let remaining = (self.deadline - now).as_secs_f64();
+        eprintln!("[rusium] sleep: deadline not yet reached, remaining={:.4}s registering timer", remaining);
         runtime::with_runtime(|rt| {
             if let Some(waker) = rt.current_waker.take() {
+                let task_id = rt.current_task_id;
+                eprintln!("[rusium] sleep: registering timer for task_id={:?}", task_id);
                 rt.shared.data.lock().unwrap().timers.add(self.deadline, waker);
                 let val: u64 = 1;
                 unsafe {
                     libc::write(rt.shared.wake_fd, &val as *const u64 as *const libc::c_void, 8);
                 }
+            } else {
+                eprintln!("[rusium] sleep: no current_waker available");
             }
             rt.current_waker = None;
         });

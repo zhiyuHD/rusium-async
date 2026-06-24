@@ -54,13 +54,18 @@ impl TimerWheel {
 
     pub fn expire(&mut self, now: Instant) -> Vec<Waker> {
         let mut fired = Vec::new();
+        let mut count = 0;
         while let Some(entry) = self.heap.peek() {
             if entry.deadline <= now {
                 let entry = self.heap.pop().unwrap();
                 fired.push(entry.waker);
+                count += 1;
             } else {
                 break;
             }
+        }
+        if count > 0 {
+            eprintln!("[rusium] timer: expired {} timer(s), {} remaining", count, self.heap.len());
         }
         fired
     }

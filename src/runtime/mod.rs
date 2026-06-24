@@ -14,6 +14,8 @@ pub(crate) struct RuntimeContext {
     pub shared: Arc<SharedCore>,
     pub pool: Arc<TaskScheduler>,
     pub current_waker: Option<Waker>,
+    /// The task_id of the currently-being-polled task (set by EventLoop).
+    pub current_task_id: Option<u64>,
 }
 
 thread_local! {
