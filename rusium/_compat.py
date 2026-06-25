@@ -166,6 +166,7 @@ class Task(Future):
         self._must_cancel = False
         self._fut_waiter = None
         self._spawned = None
+        self._cancel_waker = None  # set by Rust SpawnedFuture during poll
         self._log_destroy_pending = False
         self._ensure_spawned()
 
@@ -196,8 +197,12 @@ class Task(Future):
         self._name = value
 
     def cancel(self, msg=None):
+        if self._state != "PENDING":
+            return False
         self._must_cancel = True
-        return super().cancel(msg)
+        if self._cancel_waker is not None:
+            self._cancel_waker(self)
+        return True
 
     def cancelling(self):
         return 0
@@ -680,13 +685,75 @@ class QueueEmpty(Exception):
 
 # ─── timeout context manager ──────────────────────────────────
 
-@contextlib.contextmanager
-def timeout(delay):
-    """Context manager that raises TimeoutError if body takes too long (simplified)."""
-    # This is a synchronous context manager that can't truly time out
-    # the inner async code. For a real implementation, use wait_for.
-    # Keeping it as a simple pass-through for API compatibility.
-    yield
+class timeout:
+    """Async context manager that raises TimeoutError if the body takes too long."""
+
+    def __init__(self, delay):
+        self._delay = delay
+        self._task = None
+        self._timer_task = None
+
+    async def __aenter__(self):
+        self._task = current_task()
+        if self._task is None:
+            raise RuntimeError(
+                "Timeout context manager should be used inside a task"
+            )
+        self._timer_task = create_task(self._run_timer())
+        return self
+
+    async def _run_timer(self):
+        try:
+            await sleep(self._delay)
+            self._task.cancel()
+        except CancelledError:
+            pass
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        if self._timer_task is not None:
+            self._timer_task.cancel()
+            try:
+                await self._timer_task
+            except (CancelledError, StopIteration):
+                pass
+        if exc_type is CancelledError:
+            raise TimeoutError from exc_val
+        return False
+
+# ─── TaskGroup ────────────────────────────────────────────
+
+class TaskGroup:
+    """Structured concurrency: tasks are cancelled on group exit."""
+
+    def __init__(self):
+        self._tasks = []
+
+    def create_task(self, coro, *, name=None, context=None):
+        task = create_task(coro, name=name, context=context)
+        self._tasks.append(task)
+        return task
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        if exc_type is not None:
+            for t in self._tasks:
+                if not t.done():
+                    t.cancel()
+            await gather(*self._tasks, return_exceptions=True)
+            return False
+
+        results = await gather(*self._tasks, return_exceptions=True)
+        errors = [
+            r for r in results
+            if isinstance(r, BaseException) and not isinstance(r, CancelledError)
+        ]
+        if errors:
+            if len(errors) == 1:
+                raise errors[0]
+            raise ExceptionGroup("TaskGroup failed", errors)
+        return False
 
 # ─── Helpers ──────────────────────────────────────────────────
 
@@ -748,5 +815,5 @@ __all__ = [
     "StreamReader", "StreamWriter",
     "Lock", "Semaphore", "BoundedSemaphore", "Event", "Queue", "QueueFull", "QueueEmpty",
     "get_event_loop", "set_event_loop", "new_event_loop",
-    "timeout",
+    "timeout", "TaskGroup",
 ]

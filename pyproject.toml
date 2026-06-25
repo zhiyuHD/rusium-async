@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "rusium-async"
 requires-python = ">=3.10"
-version = "0.2.0"
+version = "0.2.1"
 description = "High-performance Python async runtime engine written in Rust"
 
 [dependency-groups]

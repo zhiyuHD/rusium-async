@@ -99,6 +99,19 @@ impl Future for SpawnedFuture {
             rt.current_waker = Some(cx.waker().clone());
         });
 
+        // Store a wake callback on the Python Task so Task.cancel() can wake us.
+        if let Some(ref th) = this.task_handle {
+            let tid = runtime::with_runtime(|rt| rt.current_task_id);
+            if let Some(id) = tid {
+                Python::try_attach(|py| {
+                    let shared = runtime::with_runtime(|rt| Arc::clone(&rt.shared));
+                    if let Ok(cb) = Py::new(py, TaskWakerCallback { shared, task_id: id }) {
+                        let _ = th.bind(py).setattr("_cancel_waker", cb);
+                    }
+                });
+            }
+        }
+
         let poll_result = Python::attach(|py| {
             // ── Save old running-task bookkeeping ──
             let old_current_task: Py<PyAny> = this.current_task_list.as_ref()
@@ -141,18 +154,30 @@ impl Future for SpawnedFuture {
 
             let bound = this.coro.bind(py);
 
-            // Retry loop: some awaitables (like aiohttp.helpers.noop) yield None
-            // to signal "resume me immediately" instead of awaiting a real Future.
-            let poll_outcome = loop {
-                match bound.call_method1("send", (py.None(),)) {
-                    Ok(val) => {
-                        if val.is_none() {
-                            continue;
-                        }
-                        break Ok(val);
-                    }
-                    Err(err) => {
-                        break Err(err);
+            // ── Check task cancellation before polling ──
+            let was_cancelled: bool = this.task_handle.as_ref()
+                .and_then(|th| {
+                    let obj = th.bind(py);
+                    obj.getattr("_must_cancel").ok()
+                        .and_then(|v| v.extract::<bool>().ok())
+                })
+                .unwrap_or(false);
+
+            if was_cancelled {
+                let th = this.task_handle.as_ref().unwrap().bind(py);
+                let _ = th.setattr("_must_cancel", false);
+            }
+
+            let poll_outcome = if was_cancelled {
+                let ce_cls = py.import("rusium._compat")
+                    .and_then(|m| m.getattr("CancelledError"))
+                    .expect("CancelledError not found");
+                bound.call_method1("throw", (ce_cls,))
+            } else {
+                loop {
+                    match bound.call_method1("send", (py.None(),)) {
+                        Ok(val) => if !val.is_none() { break Ok(val); },
+                        Err(err) => break Err(err),
                     }
                 }
             };
