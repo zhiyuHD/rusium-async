@@ -4,11 +4,15 @@ pub mod task;
 pub mod loop_;
 
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::task::Waker;
 
 use loop_::SharedCore;
 use crate::task::scheduler::TaskScheduler;
+
+pub(crate) static GLOBAL_POOL: LazyLock<Arc<TaskScheduler>> = LazyLock::new(|| {
+    Arc::new(TaskScheduler::new(4))
+});
 
 pub(crate) struct RuntimeContext {
     pub shared: Arc<SharedCore>,

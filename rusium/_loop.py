@@ -63,6 +63,8 @@ class _RawSocketTransport:
         self._loop.add_reader(self._fd, self._on_read)
         protocol.connection_made(self)
 
+    # ── Read ──────────────────────────────────────────────
+
     def _on_read(self):
         if self._closing:
             return
@@ -140,6 +142,8 @@ class _RawSocketTransport:
             except Exception:
                 pass
 
+    # ── Write ─────────────────────────────────────────────
+
     def write(self, data):
         if self._closing:
             return
@@ -212,11 +216,193 @@ class _RawSocketTransport:
         return self._protocol
 
 
+class _SslTransport(_RawSocketTransport):
+    """Transport over an SSL-wrapped socket."""
+
+    def __init__(self, loop, protocol, sock, ssl_context, *, server_hostname=None, extra=None):
+        self._raw_sock = sock
+        self._ssl_context = ssl_context
+        self._ssl_sock = ssl_context.wrap_socket(
+            sock, server_side=False, do_handshake_on_connect=False,
+            server_hostname=server_hostname,
+        )
+        self._ssl_sock.setblocking(False)
+        self._handshake_done = False
+        # Skip RawSocketTransport.__init__ — we call connection_made after handshake
+        self._loop = loop
+        self._protocol = protocol
+        self._extra = extra or {}
+        self._closing = False
+        self._write_buffer = bytearray()
+        # wrap_socket dup's the fd, so use ssl_sock.fileno()
+        self._fd = self._ssl_sock.fileno()
+
+    async def do_handshake(self):
+        """Perform SSL handshake, then register reader and notify protocol."""
+        import ssl as _ssl_mod
+        while True:
+            try:
+                self._ssl_sock.do_handshake()
+                break
+            except _ssl_mod.SSLWantReadError:
+                fut = self._loop.create_future()
+                self._loop.add_reader(self._fd, _set_future(fut))
+                try:
+                    await fut
+                finally:
+                    self._loop.remove_reader(self._fd)
+            except _ssl_mod.SSLWantWriteError:
+                fut = self._loop.create_future()
+                self._loop.add_writer(self._fd, _set_future(fut))
+                try:
+                    await fut
+                finally:
+                    self._loop.remove_writer(self._fd)
+        self._handshake_done = True
+        self._loop.add_reader(self._fd, self._on_read)
+        self._protocol.connection_made(self)
+
+    # ── Read (SSL-aware) ──────────────────────────────────
+
+    def _on_read(self):
+        if self._closing:
+            return
+        import ssl as _ssl_mod
+        try:
+            data = self._ssl_sock.read(65536)
+        except _ssl_mod.SSLWantReadError:
+            return
+        except _ssl_mod.SSLWantWriteError:
+            if not self._write_buffer:
+                self._loop.add_writer(self._fd, self._on_ssl_write_needed)
+            return
+        except (ConnectionResetError, BrokenPipeError):
+            self._on_conn_lost(None)
+            return
+        except OSError as e:
+            self._on_conn_lost(e)
+            return
+
+        if not data:
+            self._on_eof()
+            return
+
+        try:
+            self._protocol.data_received(data)
+        except Exception:
+            self._on_conn_lost(None)
+
+    def _on_ssl_write_needed(self):
+        """SSL renegotiation needs to write — attempt the read again."""
+        self._loop.remove_writer(self._fd)
+        self._on_read()
+
+    # ── Write (SSL-aware) ─────────────────────────────────
+
+    def write(self, data):
+        if self._closing:
+            return
+        import ssl as _ssl_mod
+        if isinstance(data, memoryview):
+            data = bytes(data)
+        elif not isinstance(data, bytes):
+            data = bytes(data)
+        if not self._write_buffer:
+            try:
+                n = self._ssl_sock.send(data)
+                if n < len(data):
+                    self._write_buffer += data[n:]
+                    self._flush_write()
+                return
+            except _ssl_mod.SSLWantReadError:
+                # SSL needs to read (renegotiation), register reader
+                self._loop.add_reader(self._fd, self._on_ssl_write_retry)
+                self._write_buffer = bytearray(data)
+                return
+            except _ssl_mod.SSLWantWriteError:
+                pass
+            except OSError as e:
+                self._on_conn_lost(e)
+                return
+        self._write_buffer += data
+        self._flush_write()
+
+    def _on_ssl_write_retry(self):
+        """SSL renegotiation needs to read before write — retry write."""
+        self._loop.remove_reader(self._fd)
+        buff = bytes(self._write_buffer)
+        self._write_buffer = bytearray()
+        self.write(buff)
+
+    def _on_write(self):
+        if self._closing:
+            return
+        if not self._write_buffer:
+            self._loop.remove_writer(self._fd)
+            return
+        import ssl as _ssl_mod
+        try:
+            n = self._ssl_sock.send(bytes(self._write_buffer))
+            self._write_buffer = self._write_buffer[n:]
+        except _ssl_mod.SSLWantReadError:
+            self._loop.add_reader(self._fd, self._on_ssl_write_retry)
+            return
+        except _ssl_mod.SSLWantWriteError:
+            return
+        except OSError as e:
+            self._on_conn_lost(e)
+            return
+
+        if not self._write_buffer:
+            self._loop.remove_writer(self._fd)
+
+    def get_extra_info(self, name, default=None):
+        if name == 'sslcontext':
+            return self._ssl_context
+        if name == 'ssl_object':
+            return self._ssl_sock
+        return super().get_extra_info(name, default)
+
+    def _on_conn_lost(self, exc):
+        if self._closing:
+            return
+        self._closing = True
+        try:
+            self._loop.remove_reader(self._fd)
+        except Exception:
+            pass
+        try:
+            self._loop.remove_writer(self._fd)
+        except Exception:
+            pass
+        try:
+            self._ssl_sock.close()
+        except Exception:
+            pass
+        cb = getattr(self._protocol, 'connection_lost', None)
+        if cb is not None:
+            try:
+                cb(exc)
+            except Exception:
+                pass
+
+    def close(self):
+        self._on_conn_lost(None)
+
+
+def _set_future(fut):
+    """Return a callback that resolves the given future."""
+    def _cb():
+        if not fut.done():
+            fut.set_result(None)
+    return _cb
+
+
 class RusiumEventLoop(asyncio.AbstractEventLoop):
     """asyncio-compatible event loop backed by rusium's Rust engine."""
 
-    def __init__(self):
-        self._loop = _RustLoop()
+    def __init__(self, _loop=None):
+        self._loop = _loop or _RustLoop()
         self._clock = time.monotonic
         self._running = False
         self._closed = False
@@ -428,15 +614,24 @@ class RusiumEventLoop(asyncio.AbstractEventLoop):
 
     async def create_connection(self, protocol_factory, host=None, port=None,
                                 *, ssl=None, **kwargs):
-        if ssl is not None:
-            raise NotImplementedError("SSL not supported yet")
+        server_hostname = kwargs.get('server_hostname')
+        # Support both `ssl=` and `server_hostname=` for compatibility
 
         # If a pre-connected sock is provided (e.g. from aiohttp's happy eyeballs), use it
         if 'sock' in kwargs:
             sock = kwargs['sock']
             protocol = protocol_factory()
-            extra = {"peername": sock.getpeername()}
-            transport = _RawSocketTransport(self, protocol, sock, extra=extra)
+            if ssl is not None:
+                ssl_hostname = server_hostname or host
+                transport = _SslTransport(
+                    self, protocol, sock, ssl,
+                    server_hostname=ssl_hostname,
+                    extra={"peername": sock.getpeername()},
+                )
+                await transport.do_handshake()
+            else:
+                extra = {"peername": sock.getpeername()}
+                transport = _RawSocketTransport(self, protocol, sock, extra=extra)
             return transport, protocol
 
         sock = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
@@ -463,7 +658,16 @@ class RusiumEventLoop(asyncio.AbstractEventLoop):
 
         extra = {"peername": (host, port)}
         protocol = protocol_factory()
-        transport = _RawSocketTransport(self, protocol, sock, extra=extra)
+        if ssl is not None:
+            ssl_hostname = server_hostname or host
+            transport = _SslTransport(
+                self, protocol, sock, ssl,
+                server_hostname=ssl_hostname,
+                extra=extra,
+            )
+            await transport.do_handshake()
+        else:
+            transport = _RawSocketTransport(self, protocol, sock, extra=extra)
         return transport, protocol
 
     async def create_server(self, protocol_factory, host=None, port=None,

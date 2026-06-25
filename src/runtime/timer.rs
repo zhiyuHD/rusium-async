@@ -65,7 +65,6 @@ impl TimerWheel {
             }
         }
         if count > 0 {
-            eprintln!("[rusium] timer: expired {} timer(s), {} remaining", count, self.heap.len());
         }
         fired
     }

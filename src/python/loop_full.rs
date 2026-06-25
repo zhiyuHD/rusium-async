@@ -113,7 +113,7 @@ impl PyEventLoop {
         let el = EventLoop::new()
             .map_err(|e| pyo3::exceptions::PyOSError::new_err(e.to_string()))?;
         let shared = el.shared();
-        let pool = Arc::new(TaskScheduler::new(4));
+        let pool = crate::runtime::GLOBAL_POOL.clone();
 
         // Set up runtime context eagerly so _rusium_spawn works immediately
         runtime::set_runtime(RuntimeContext {
@@ -218,15 +218,18 @@ impl PyEventLoop {
         }
         self.ensure_initialized()?;
 
-        let inner = Arc::clone(&self.inner);
-
         self.running.store(true, Ordering::SeqCst);
 
+        // Use py.detach() so the GIL is released during epoll_wait, allowing thread
+        // pool workers (e.g. DNS resolution) to acquire the GIL.  Without this,
+        // Runnable workers block forever trying to set_result on a Future.
+        //
+        // The running loop (for asyncio.get_running_loop()) is set via Python's
+        // _get_running_loop … patching at module init in _compat.py.
+        let inner = Arc::clone(&self.inner);
         py.detach(move || {
             let mut guard = inner.lock().unwrap();
-            if let Some(ref mut el) = *guard {
-                el.run_forever();
-            }
+            if let Some(ref mut el) = *guard { el.run_forever(); }
         });
 
         self.running.store(false, Ordering::SeqCst);
@@ -255,18 +258,14 @@ impl PyEventLoop {
         // Spawn the future into the event loop
         {
             let mut guard = inner.lock().unwrap();
-            if let Some(ref el) = *guard {
-                el.spawn(future);
-            }
+            if let Some(ref el) = *guard { el.spawn(future); }
         }
 
         self.running.store(true, Ordering::SeqCst);
 
         py.detach(move || {
             let mut guard = inner.lock().unwrap();
-            if let Some(ref mut el) = *guard {
-                el.run();
-            }
+            if let Some(ref mut el) = *guard { el.run(); }
         });
 
         self.running.store(false, Ordering::SeqCst);

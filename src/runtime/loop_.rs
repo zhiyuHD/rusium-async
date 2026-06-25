@@ -81,7 +81,7 @@ impl SharedCore {
             return;
         }
 
-        let mut events: u32 = libc::EPOLLET as u32;
+        let mut events: u32 = 0;
         if has_read { events |= libc::EPOLLIN as u32; }
         if has_write { events |= libc::EPOLLOUT as u32; }
 
@@ -239,7 +239,6 @@ impl EventLoop {
         data.ready_queue.push_back(id);
         let val: u64 = 1;
         unsafe { libc::write(self.shared.wake_fd, &val as *const u64 as *const libc::c_void, 8); }
-        eprintln!("[rusium] spawn task id={} total_tasks={}", id, data.tasks.len());
         id
     }
 
@@ -300,10 +299,6 @@ impl EventLoop {
 
     fn compute_timeout(&self) -> i32 {
         let data = self.shared.data.lock().unwrap();
-        let tasks = data.tasks.len();
-        let ready = data.ready_queue.len();
-        let soon = data.soon_queue.len();
-        let later = data.later_queue.len();
         if !data.soon_queue.is_empty() || !data.ready_queue.is_empty() { return 0; }
         let mut min_timeout: Option<Duration> = None;
         if let Some(d) = data.timers.next_timeout() { min_timeout = Some(d); }
@@ -311,11 +306,7 @@ impl EventLoop {
             let d = if entry.deadline > Instant::now() { entry.deadline - Instant::now() } else { Duration::ZERO };
             min_timeout = match min_timeout { Some(cur) => Some(cur.min(d)), None => Some(d) };
         }
-        let t = min_timeout.map(|d| d.as_millis().max(1).min(i32::MAX as u128) as i32).unwrap_or(100);
-        if tasks > 0 {
-            eprintln!("[rusium] timeout={}ms tasks={} ready={} soon={} later={}", t, tasks, ready, soon, later);
-        }
-        t
+        min_timeout.map(|d| d.as_millis().max(1).min(i32::MAX as u128) as i32).unwrap_or(100)
     }
 
     fn poll_ready_tasks(&self) {
@@ -323,11 +314,7 @@ impl EventLoop {
             let mut data = self.shared.data.lock().unwrap();
             data.ready_queue.drain(..).collect()
         };
-        if !tasks_to_poll.is_empty() {
-            eprintln!("[rusium] poll_ready: {} tasks to poll: {:?}", tasks_to_poll.len(), tasks_to_poll);
-        }
         for task_id in tasks_to_poll {
-            eprintln!("[rusium] poll_ready: polling task_id={}", task_id);
             let maybe_task = {
                 let mut data = self.shared.data.lock().unwrap();
                 data.tasks.remove(&task_id)
@@ -338,17 +325,13 @@ impl EventLoop {
                 runtime::with_runtime(|rt| rt.current_task_id = Some(task_id));
                 match task.poll(&mut cx) {
                     std::task::Poll::Ready(()) => {
-                        eprintln!("[rusium] poll_ready: task_id={} → Ready (completed)", task_id);
                     }
                     std::task::Poll::Pending => {
-                        eprintln!("[rusium] poll_ready: task_id={} → Pending (re-inserted)", task_id);
                         let mut data = self.shared.data.lock().unwrap();
                         data.tasks.insert(task_id, task);
                     }
                 }
                 runtime::with_runtime(|rt| rt.current_task_id = None);
-            } else {
-                eprintln!("[rusium] poll_ready: task_id={} not found (already removed)", task_id);
             }
         }
     }
@@ -362,20 +345,15 @@ impl EventLoop {
         };
         if nfds < 0 {
             let err = io::Error::last_os_error();
-            eprintln!("[rusium] epoll_wait error: {}", err);
             if err.kind() == io::ErrorKind::Interrupted { return true; }
             return false;
         }
-        eprintln!("[rusium] epoll_wait returned {} events (timeout={}ms)", nfds, timeout);
         self.clear_wake_fd();
         self.process_fd_events(&events[..nfds as usize]);
         self.process_later_queue();
         self.process_soon_queue();
         let now = Instant::now();
         let expired_wakers = { let mut data = self.shared.data.lock().unwrap(); data.timers.expire(now) };
-        if !expired_wakers.is_empty() {
-            eprintln!("[rusium] loop_iteration: {} expired timer wakers, waking tasks", expired_wakers.len());
-        }
         for w in expired_wakers { w.wake(); }
         self.poll_ready_tasks();
         true
@@ -388,31 +366,14 @@ impl EventLoop {
             let mut d = self.shared.data.lock().unwrap();
             d.stopped = false;
             d.running = true;
-            eprintln!("[rusium] loop run: started with {} tasks", d.tasks.len());
         }
-        let mut iteration = 0;
         loop {
-            iteration += 1;
-            let n_tasks = {
-                let data = self.shared.data.lock().unwrap();
-                data.tasks.len()
-            };
             let exit = {
                 let data = self.shared.data.lock().unwrap();
                 !data.running || data.stopped || data.tasks.is_empty()
             };
-            if exit {
-                let reason = {
-                    let data = self.shared.data.lock().unwrap();
-                    if !data.running { "not running" }
-                    else if data.stopped { "stopped" }
-                    else { "no tasks" }
-                };
-                eprintln!("[rusium] loop run: exiting after {} iterations, reason={} tasks={}", iteration, reason, n_tasks);
-                break;
-            }
+            if exit { break; }
             if !self.loop_iteration() {
-                eprintln!("[rusium] loop run: loop_iteration returned false, exiting");
                 break;
             }
         }

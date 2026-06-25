@@ -4,6 +4,7 @@ mod defer;
 mod spawn;
 mod tcp;
 mod loop_full;
+mod sync;
 
 use pyo3::prelude::*;
 
@@ -22,5 +23,6 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<tcp::PyTcpStream>()?;
     m.add_class::<tcp::PyTcpListener>()?;
     m.add_class::<spawn::TaskWakerCallback>()?;
+    m.add_class::<sync::PyWakerQueue>()?;
     Ok(())
 }

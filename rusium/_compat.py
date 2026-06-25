@@ -14,8 +14,29 @@ import time as _time
 from ._rusium import _spawn as _rusium_spawn
 from ._rusium import run as _rusium_run
 from ._rusium import sleep as _rusium_raw_sleep
+from ._rusium import PyWakerQueue as _PyWakerQueue
+from ._rusium import PyEventLoop as _PyEventLoop
 
+import asyncio
 import asyncio.tasks as _asyncio_tasks
+
+# ─── Running loop compatibility for aiohttp ────────────
+# The event loop runs on a detached thread (py.detach), so the standard
+# thread-local registered loop is invisible.  We patch asyncio._get_running_loop
+# to check a module-level global first.
+
+_rusium_running_loop = None
+
+def _patch_running_loop():
+    original_get = asyncio._get_running_loop
+    def patched_get():
+        loop = _rusium_running_loop
+        if loop is not None:
+            return loop
+        return original_get()
+    asyncio._get_running_loop = patched_get
+
+_patch_running_loop()
 
 # ─── Exceptions ───────────────────────────────────────────────
 
@@ -149,26 +170,15 @@ class Task(Future):
         self._ensure_spawned()
 
     async def _run(self):
-        import sys as _sys
-        _sys.stderr.write(f"[rusium_py] _run() started\n")
-        _sys.stderr.flush()
         try:
             result = await self._coro
-            _sys.stderr.write(f"[rusium_py] _run() got result={result!r}\n")
-            _sys.stderr.flush()
             if not self.cancelled():
                 self.set_result(result)
         except CancelledError:
-            _sys.stderr.write(f"[rusium_py] _run() caught CancelledError\n")
-            _sys.stderr.flush()
             self._state = "CANCELLED"
         except Exception as e:
-            _sys.stderr.write(f"[rusium_py] _run() caught {type(e).__name__}: {e}\n")
-            _sys.stderr.flush()
             if not self.cancelled():
                 self.set_exception(e)
-        _sys.stderr.write(f"[rusium_py] _run() finished\n")
-        _sys.stderr.flush()
 
     def _ensure_spawned(self):
         if self._spawned is None:
@@ -195,15 +205,17 @@ class Task(Future):
     def uncancel(self):
         return 0
 
+def create_task(coro, *, name=None, context=None, loop=None):
+    """Schedule a coroutine and return a Task."""
+    if loop is None:
+        loop = _rusium_running_loop
+    return Task(coro, loop=loop, name=name, context=context)
+
 def ensure_future(coro_or_future, *, loop=None):
     """Wrap coroutine in a Task if not already a Future/Task."""
     if isinstance(coro_or_future, Future):
         return coro_or_future
-    return Task(coro_or_future, loop=loop)
-
-def create_task(coro, *, name=None, context=None, loop=None):
-    """Schedule a coroutine and return a Task."""
-    return Task(coro, loop=loop, name=name, context=context)
+    return create_task(coro_or_future, loop=loop)
 
 # ─── sleep (alias) ────────────────────────────────────────────
 
@@ -214,14 +226,20 @@ async def sleep(delay, result=None):
 
 # ─── run ──────────────────────────────────────────────────────
 
+_run_loop = None
+
 def run(main, *, debug=None, loop_factory=None):
     """Execute a coroutine and return its result."""
+    global _run_loop, _rusium_running_loop
+    if _run_loop is None or _run_loop.is_closed():
+        _run_loop = _PyEventLoop()
     from ._loop import RusiumEventLoop
-    loop = RusiumEventLoop()
+    loop = RusiumEventLoop(_loop=_run_loop)
+    _rusium_running_loop = loop
     try:
         return loop.run_until_complete(main)
     finally:
-        loop.close()
+        _rusium_running_loop = None
 
 # ─── gather ───────────────────────────────────────────────────
 
@@ -466,17 +484,33 @@ class StreamWriter:
 
 # ─── Locks ────────────────────────────────────────────────────
 
+# ─── Generator-based park helper ──────────────────────────
+# Using a generator for __await__ means 1 FFI call per park
+# (store_waker) instead of 2 (__await__ + __next__ iterator).
+
+class _ParkAwaitable:
+    """Awaitable that stores the current waker and parks the task."""
+    __slots__ = ('_park',)
+
+    def __init__(self, park):
+        self._park = park
+
+    def __await__(self):
+        self._park.store_waker()
+        yield True
+
 class Lock:
-    """Simplified asyncio-compat Lock."""
+    """Simplified asyncio-compat Lock — hybrid Python/Rust."""
     def __init__(self):
         self._locked = False
-        self._waiters = []
+        self._waiters = 0
+        self._park = _PyWakerQueue()
 
     async def acquire(self):
         while self._locked:
-            fut = Future()
-            self._waiters.append(fut)
-            await fut
+            self._waiters += 1
+            await _ParkAwaitable(self._park)
+            self._waiters -= 1
         self._locked = True
         return True
 
@@ -485,8 +519,7 @@ class Lock:
             raise RuntimeError("Lock not acquired")
         self._locked = False
         if self._waiters:
-            w = self._waiters.pop(0)
-            w.set_result(True)
+            self._park.wake_one()
 
     def locked(self):
         return self._locked
@@ -499,23 +532,24 @@ class Lock:
         self.release()
 
 class Semaphore:
-    """Simplified asyncio-compat Semaphore."""
+    """Simplified asyncio-compat Semaphore — hybrid Python/Rust."""
     def __init__(self, value=1):
         self._value = value
-        self._waiters = []
+        self._waiters = 0
+        self._park = _PyWakerQueue()
 
     async def acquire(self):
         while self._value <= 0:
-            fut = Future()
-            self._waiters.append(fut)
-            await fut
+            self._waiters += 1
+            await _ParkAwaitable(self._park)
+            self._waiters -= 1
         self._value -= 1
         return True
 
     def release(self):
         self._value += 1
         if self._waiters:
-            self._waiters.pop(0).set_result(True)
+            self._park.wake_one()
 
     def locked(self):
         return self._value <= 0
@@ -527,26 +561,50 @@ class Semaphore:
     async def __aexit__(self, *args):
         self.release()
 
-class BoundedSemaphore(Semaphore):
+class BoundedSemaphore:
+    """Simplified asyncio-compat BoundedSemaphore — hybrid Python/Rust."""
     def __init__(self, value=1):
-        super().__init__(value)
         self._bound = value
+        self._value = value
+        self._waiters = 0
+        self._park = _PyWakerQueue()
+
+    async def acquire(self):
+        while self._value <= 0:
+            self._waiters += 1
+            await _ParkAwaitable(self._park)
+            self._waiters -= 1
+        self._value -= 1
+        return True
+
     def release(self):
         if self._value >= self._bound:
             raise ValueError("Semaphore released too many times")
-        super().release()
+        self._value += 1
+        if self._waiters:
+            self._park.wake_one()
+
+    def locked(self):
+        return self._value <= 0
+
+    async def __aenter__(self):
+        await self.acquire()
+        return self
+
+    async def __aexit__(self, *args):
+        self.release()
 
 class Event:
-    """Simplified asyncio-compat Event."""
+    """Simplified asyncio-compat Event — hybrid Python/Rust."""
     def __init__(self):
         self._set = False
-        self._waiters = []
+        self._waiters = 0
+        self._park = _PyWakerQueue()
 
     def set(self):
         self._set = True
-        for w in self._waiters:
-            w.set_result(True)
-        self._waiters.clear()
+        if self._waiters:
+            self._park.wake_all()
 
     def clear(self):
         self._set = False
@@ -557,9 +615,10 @@ class Event:
     async def wait(self):
         if self._set:
             return True
-        fut = Future()
-        self._waiters.append(fut)
-        await fut
+        while not self._set:
+            self._waiters += 1
+            await _ParkAwaitable(self._park)
+            self._waiters -= 1
         return True
 
 # ─── Queue ────────────────────────────────────────────────────
@@ -646,10 +705,14 @@ def istask(obj):
 # ─── Event loop stubs ─────────────────────────────────────────
 
 def get_event_loop():
-    raise RuntimeError(
-        "Rusium does not support get_event_loop(). "
-        "Use rusium.run() instead."
-    )
+    """Return the running event loop, or raise."""
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        raise RuntimeError(
+            "Rusium does not support get_event_loop() without a running loop. "
+            "Use rusium.run() instead."
+        )
 
 def set_event_loop(loop):
     raise NotImplementedError
